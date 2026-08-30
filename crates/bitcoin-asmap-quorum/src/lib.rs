@@ -16,6 +16,8 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
 };
 use log::{debug, info, trace, warn};
+pub mod rbsr;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -41,6 +43,35 @@ pub const IPFS_BOOTSTRAP_NODES: [&str; 4] = [
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
     "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
 ];
+
+/// Log the outcome of a gossipsub publish instead of discarding it.
+///
+/// Both publish sites previously used `let _ = ...`, so the single most likely
+/// production failure -- a claim larger than `max_transmit_size` -- was
+/// entirely silent: the node looked like a healthy participant while
+/// publishing nothing at all. A real asmap is ~262x the limit (issue #4), so
+/// that is the *expected* failure rather than an exotic one, and it deserves a
+/// message naming the cause.
+fn report_publish(
+    result: std::result::Result<gossipsub::MessageId, gossipsub::PublishError>,
+    encoded_len: usize,
+    target: &'static str,
+) {
+    match result {
+        Ok(id) => {
+            trace!(target: "asmap::publish", "{target}: published {encoded_len} bytes as {id}")
+        }
+        Err(gossipsub::PublishError::MessageTooLarge) => warn!(
+            target: "asmap::publish",
+            "{target}: claim of {encoded_len} bytes exceeds the {MAX_CLAIM_BYTES}-byte gossipsub \
+             limit and was NOT published; peers will not see this node's claim this round"
+        ),
+        Err(err) => warn!(
+            target: "asmap::publish",
+            "{target}: claim of {encoded_len} bytes was not published: {err}"
+        ),
+    }
+}
 
 fn canonical_claim_bytes(epoch: u64, sender_id: &str, entries: &[AsmapEntry]) -> Vec<u8> {
     let mut entries = entries.to_vec();
@@ -639,7 +670,7 @@ fn run_diff_addrs(args: &[String]) -> Result<()> {
 }
 
 /// A single `prefix -> ASN` mapping used in claims and reports.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsmapEntry {
     pub ip_prefix: String,
     pub asn: u32,
@@ -1826,7 +1857,12 @@ async fn run_serve_async(args: &[String]) -> Result<()> {
                 local_claim.epoch = engine.epoch();
                 local_claim.claim_hash = claim_hash(local_claim.epoch, &local_claim.sender_id, &local_claim.entries);
                 let encoded = serde_json::to_vec(&local_claim)?;
-                let _ = swarm.behaviour_mut().gossipsub.publish(topic.clone(), encoded);
+                let encoded_len = encoded.len();
+                report_publish(
+                    swarm.behaviour_mut().gossipsub.publish(topic.clone(), encoded),
+                    encoded_len,
+                    "asmap::serve",
+                );
             }
             _ = epoch_timer.tick() => {
                 // Saturating: a plain `+ 1` panics in debug and wraps to 0
@@ -1987,7 +2023,12 @@ async fn run_collect_async(args: &[String]) -> Result<()> {
                 local_claim.epoch = engine.epoch();
                 local_claim.claim_hash = claim_hash(local_claim.epoch, &local_claim.sender_id, &local_claim.entries);
                 let encoded = serde_json::to_vec(&local_claim)?;
-                let _ = swarm.behaviour_mut().gossipsub.publish(topic.clone(), encoded);
+                let encoded_len = encoded.len();
+                report_publish(
+                    swarm.behaviour_mut().gossipsub.publish(topic.clone(), encoded),
+                    encoded_len,
+                    "asmap::collect",
+                );
             }
             _ = refresh_timer.tick() => {
                 debug!(target: "asmap::collect", "refreshing RIS snapshot for epoch {}", engine.epoch());
