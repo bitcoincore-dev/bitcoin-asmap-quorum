@@ -16,6 +16,8 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
 };
 use log::{debug, info, trace, warn};
+pub mod rbsr;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -639,7 +641,7 @@ fn run_diff_addrs(args: &[String]) -> Result<()> {
 }
 
 /// A single `prefix -> ASN` mapping used in claims and reports.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsmapEntry {
     pub ip_prefix: String,
     pub asn: u32,
