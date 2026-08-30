@@ -71,3 +71,34 @@ fn reconciliation_cost_scales_with_difference_not_set_size() {
     }
     println!();
 }
+
+/// The announcement is what actually fixes the size problem: it is a fixed
+/// couple of hundred bytes no matter how large the claim is.
+#[test]
+fn the_announcement_is_constant_size_and_always_fits() {
+    use bitcoin_asmap_quorum::rbsr::{ClaimAnnouncement, EntrySet};
+    println!(
+        "\n{:>10} {:>16} {:>14} {:>10}",
+        "entries", "claim JSON", "announcement", "fits"
+    );
+    for n in [1_000usize, 100_000, 410_000, 1_000_000] {
+        let set = EntrySet::new(base(n));
+        let ann = ClaimAnnouncement {
+            epoch: 1_772_726_400,
+            sender_id: "12D3KooWQX9VUAs4V375omTedRoX94gGVrmBoXakvyXUqpvBDhzt".into(),
+            claim_hash: "0".repeat(64),
+            entry_count: n,
+            root: set.root(),
+        };
+        let a = serde_json::to_vec(&ann)
+            .expect("announcement serializes")
+            .len();
+        let c = json_bytes(&base(n));
+        println!(
+            "{n:>10} {c:>16} {a:>14} {:>10}",
+            if a <= 65536 { "yes" } else { "no" }
+        );
+        assert!(a <= 512, "announcement must stay small: {a} bytes at n={n}");
+    }
+    println!();
+}

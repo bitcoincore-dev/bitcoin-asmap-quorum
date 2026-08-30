@@ -213,7 +213,19 @@ impl Reply {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reconciled {
     /// Entries the peer holds that we lacked, or held with a different ASN.
+    ///
+    /// The delta, useful for logging and metrics. Reconstruction uses
+    /// [`Self::settled`] and [`Self::settled_entries`] instead, because the
+    /// delta alone cannot express an entry the peer *lacks*.
     pub learned: Vec<AsmapEntry>,
+    /// Key ranges the peer resolved by sending its full contents.
+    ///
+    /// Within these ranges the peer's entries are known exactly, so our own
+    /// contents there can be replaced wholesale. Outside them both sides'
+    /// fingerprints matched, which means identical membership.
+    pub settled: Vec<(u64, u64)>,
+    /// Every entry the peer sent for [`Self::settled`], unfiltered.
+    pub settled_entries: Vec<AsmapEntry>,
     /// Round trips consumed.
     pub rounds: usize,
     /// Total bytes of reconciliation messages exchanged, both directions.
@@ -264,6 +276,8 @@ pub fn reconcile(local: &EntrySet, remote: &EntrySet) -> Reconciled {
         if reply.is_done() {
             break;
         }
+        out.settled.extend(reply.settled.iter().copied());
+        out.settled_entries.extend(reply.entries.iter().cloned());
         out.learned.extend(reply.entries);
 
         // Answer with OUR fingerprint for each range the peer could not
@@ -297,9 +311,127 @@ fn encoded_len<T: Serialize>(v: &T) -> usize {
     serde_json::to_vec(v).map(|b| b.len()).unwrap_or(0)
 }
 
+/// What a node gossips instead of a full claim.
+///
+/// This is the piece that makes the size problem go away: it is a fixed ~200
+/// bytes regardless of how large the claim is, so it always fits a gossipsub
+/// message. A peer that already agrees can tell so from `claim_hash` alone and
+/// do nothing further. A peer that disagrees reconciles the difference over a
+/// request/response stream and reconstructs the sender's entries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimAnnouncement {
+    /// Round this claim belongs to.
+    pub epoch: u64,
+    /// Claimed sender, checked against the transport source exactly as a full
+    /// claim's `sender_id` is.
+    pub sender_id: String,
+    /// Hash of the sender's full claim, in the existing `claim_hash` form.
+    ///
+    /// This is what makes reconciliation safe to trust: after rebuilding what
+    /// it believes the sender holds, a receiver recomputes this and compares.
+    /// A mismatch means the reconstruction is wrong or the peer lied, and the
+    /// claim must be discarded rather than tallied.
+    pub claim_hash: String,
+    /// How many entries the sender holds, so a receiver can size the work and
+    /// reject an implausible announcement before reconciling at all.
+    pub entry_count: usize,
+    /// Fingerprint over the sender's whole key space, so a receiver that
+    /// already agrees can skip the exchange entirely.
+    pub root: Fingerprint,
+}
+
+/// Why a reconstructed claim was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RebuildError {
+    /// The rebuilt entry count disagrees with the announcement.
+    CountMismatch {
+        /// Entries the announcement promised.
+        announced: usize,
+        /// Entries actually rebuilt.
+        rebuilt: usize,
+    },
+    /// The rebuilt entries do not hash to the announced `claim_hash`.
+    ///
+    /// Either reconciliation did not converge or the peer announced a hash it
+    /// cannot back. Both are fatal: the entries must not be tallied.
+    HashMismatch {
+        /// Hash the announcement promised.
+        announced: String,
+        /// Hash of what was actually rebuilt.
+        rebuilt: String,
+    },
+}
+
+impl std::fmt::Display for RebuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CountMismatch { announced, rebuilt } => {
+                write!(f, "announced {announced} entries but rebuilt {rebuilt}")
+            }
+            Self::HashMismatch { announced, rebuilt } => {
+                write!(f, "announced claim_hash {announced} but rebuilt {rebuilt}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RebuildError {}
+
+/// Rebuild a peer's claim from our own set plus what reconciliation taught us,
+/// and prove the result is exactly what the peer announced.
+///
+/// The proof is the point. Reconciliation is an optimisation over "send me
+/// everything", and an optimisation that silently returns the wrong set would
+/// corrupt the tally in a way no downstream check would catch. Recomputing
+/// `claim_hash` over the reconstruction reduces trust in the reconciliation
+/// back to trust in a hash the sender already committed to.
+pub fn rebuild_and_verify(
+    local: &EntrySet,
+    settled: &[(u64, u64)],
+    settled_entries: &[AsmapEntry],
+    announcement: &ClaimAnnouncement,
+    hash_claim: impl Fn(u64, &str, &[AsmapEntry]) -> String,
+) -> Result<Vec<AsmapEntry>, RebuildError> {
+    let mut rebuilt: BTreeMap<u64, AsmapEntry> = local
+        .entries()
+        .map(|e| (entry_key(&e.ip_prefix), e.clone()))
+        .collect();
+    // Inside a settled range the peer's contents are known exactly, so drop
+    // ours first. Without this, an entry we hold and the peer does not would
+    // survive into their reconstructed claim and the hash check would fail --
+    // correctly, but with no way to tell a lying peer from our own extras.
+    for (lo, hi) in settled {
+        let doomed: Vec<u64> = rebuilt.range(*lo..=*hi).map(|(k, _)| *k).collect();
+        for k in doomed {
+            rebuilt.remove(&k);
+        }
+    }
+    for e in settled_entries {
+        rebuilt.insert(entry_key(&e.ip_prefix), e.clone());
+    }
+
+    let entries: Vec<AsmapEntry> = rebuilt.into_values().collect();
+    if entries.len() != announcement.entry_count {
+        return Err(RebuildError::CountMismatch {
+            announced: announcement.entry_count,
+            rebuilt: entries.len(),
+        });
+    }
+
+    let hash = hash_claim(announcement.epoch, &announcement.sender_id, &entries);
+    if hash != announcement.claim_hash {
+        return Err(RebuildError::HashMismatch {
+            announced: announcement.claim_hash.clone(),
+            rebuilt: hash,
+        });
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     /// Pinned wire value. Changing it is a protocol break, not a refactor.
     const GOLDEN_KEY: u64 = 0x9bf0_66c8_e4b1_52d0;
@@ -399,6 +531,99 @@ mod tests {
             expected.sort_by_key(|x| entry_key(&x.ip_prefix));
             assert_eq!(r.learned, expected, "case: {name}");
         }
+    }
+
+    /// Stand-in for `claim_hash`, in the same canonical form: entries sorted
+    /// by (prefix, asn), hashed with the epoch and sender.
+    fn hash_claim(epoch: u64, sender: &str, entries: &[AsmapEntry]) -> String {
+        let mut v = entries.to_vec();
+        v.sort_by(|a, b| a.ip_prefix.cmp(&b.ip_prefix).then(a.asn.cmp(&b.asn)));
+        let mut h = Sha256::new();
+        h.update(format!("epoch={epoch}\nsender={sender}\n").as_bytes());
+        for e in &v {
+            h.update(format!("{}|{}\n", e.ip_prefix, e.asn).as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+
+    fn announce(epoch: u64, sender: &str, set: &EntrySet) -> ClaimAnnouncement {
+        let entries: Vec<AsmapEntry> = set.entries().cloned().collect();
+        ClaimAnnouncement {
+            epoch,
+            sender_id: sender.to_string(),
+            claim_hash: hash_claim(epoch, sender, &entries),
+            entry_count: entries.len(),
+            root: set.root(),
+        }
+    }
+
+    /// The property the whole design rests on: after reconciling, a receiver
+    /// rebuilds the sender's claim and it hashes to the announced value --
+    /// across every shape of divergence, including entries the peer lacks.
+    #[test]
+    fn reconstruction_verifies_against_the_announced_claim_hash() {
+        let base = many(4_000);
+        for (name, theirs) in [
+            ("changed", {
+                let mut v = base.clone();
+                v[3].asn = 777;
+                v[3_999].asn = 778;
+                v
+            }),
+            ("peer has extra", {
+                let mut v = base.clone();
+                v.push(e("203.0.113.0/24", 65001));
+                v
+            }),
+            ("peer lacks some", {
+                let mut v = base.clone();
+                v.truncate(3_900);
+                v
+            }),
+            ("both directions", {
+                let mut v = base.clone();
+                v.truncate(3_950);
+                v[10].asn = 4242;
+                v.push(e("198.51.100.7/32", 65099));
+                v
+            }),
+        ] {
+            let local = EntrySet::new(base.clone());
+            let remote = EntrySet::new(theirs.clone());
+            let ann = announce(9, "peer-a", &remote);
+
+            let r = reconcile(&local, &remote);
+            let rebuilt =
+                rebuild_and_verify(&local, &r.settled, &r.settled_entries, &ann, hash_claim)
+                    .unwrap_or_else(|e| panic!("case {name}: {e}"));
+
+            assert_eq!(rebuilt, EntrySet::new(theirs).into_entries(), "case {name}");
+        }
+    }
+
+    /// A peer announcing a hash it cannot back must be rejected, not tallied.
+    #[test]
+    fn a_dishonest_announcement_is_rejected() {
+        let base = many(1_000);
+        let mut theirs = base.clone();
+        theirs[0].asn = 5;
+        let local = EntrySet::new(base);
+        let remote = EntrySet::new(theirs);
+
+        let mut ann = announce(9, "peer-a", &remote);
+        ann.claim_hash = "0".repeat(64);
+        let r = reconcile(&local, &remote);
+        assert!(matches!(
+            rebuild_and_verify(&local, &r.settled, &r.settled_entries, &ann, hash_claim),
+            Err(RebuildError::HashMismatch { .. })
+        ));
+
+        let mut ann2 = announce(9, "peer-a", &remote);
+        ann2.entry_count += 1;
+        assert!(matches!(
+            rebuild_and_verify(&local, &r.settled, &r.settled_entries, &ann2, hash_claim),
+            Err(RebuildError::CountMismatch { .. })
+        ));
     }
 
     /// Applying what we learned must reproduce the peer's set exactly --
